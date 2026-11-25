@@ -322,7 +322,7 @@ def prepare(destination):
         nodes = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))
                  or isinstance(n, ast.FunctionDef) and n.name == visible_name]
         visible = "\n\n".join(ast.get_source_segment(spec["checks"], n) for n in nodes) + "\n"
-        (source / "tests/test_smoke.py").write_text(visible)
+        (source / "tests/test_behavior.py").write_text(visible)
         env = dict(os.environ, GIT_AUTHOR_DATE="2026-11-01T08:26:03+00:00",
                    GIT_COMMITTER_DATE="2026-11-01T08:26:03+00:00")
         for args in [("init", "-q"), ("config", "user.name", "Diagnostic fixture"),

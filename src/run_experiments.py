@@ -118,7 +118,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--data", type=Path, default=Path("data/competition"))
+    parser.add_argument("--data", type=Path, default=Path("dataset/competition"))
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--model-name", choices=MODEL_NAMES, default=MODEL_NAMES[0])
     parser.add_argument("--tensor-parallel-size", type=int, default=4)

@@ -26,7 +26,7 @@ submit_patch 使用 git add -N .，随后提取相对 _swegemma_baseline 的 bin
 
 超时或未显式提交时 harness 可回收非空 diff；仍应验证后显式 submit_patch
 
-当前安装的swegemma 0.2.11源码与data/wheelhouse同名官方wheel逐字节相同：agent_runner.py第1054—1078行在未提交时收集工作区diff；verification.py第697行在resolved=True时将error设为None。因此最终error为空、非空patch和测试通过不能倒推出Agent没有预算终止或已主动提交，显式提交、结束状态与修复判定应分列，不据此修改原始resolved
+当前安装的swegemma 0.2.11源码与cache/wheelhouse同名官方wheel逐字节相同：agent_runner.py第1054—1078行在未提交时收集工作区diff；verification.py第697行在resolved=True时将error设为None。因此最终error为空、非空patch和测试通过不能倒推出Agent没有预算终止或已主动提交，显式提交、结束状态与修复判定应分列，不据此修改原始resolved
 
 五工具研究的fastapi_5624候选就是当前实例：完整trace未见submit_patch，记录仍有2090字节补丁、指定测试及另一干净副本各一项通过。这与本地SDK的回收行为相容，不是本项目另加自动修补，也不证明隐藏评分环境当前使用完全相同版本。核实的agent_runner.py源码SHA256为4d7eccabd203c26f7c39e882684d2fd851f383f6a5c76c4a75b0e559cd5d6a18，原始trace及结果保留在output/research/edit-first-menu/development
 
@@ -60,7 +60,7 @@ case_wall_seconds另含本地执行包装和额外干净副本审核。trace_ela
 
 官方文档提供 swegemma eval --tasks tasks.jsonl --snapshots-dir snapshots --submission-dir sample_submission --results-dir results --sandbox docker 的入口；支持 --task-id 和 --sandbox subprocess 等参数
 
-开发检查在 Linux 服务器的 agent 环境运行，正式评分仍由 Kaggle 执行，配置与判读见 [baseline 说明](../workflow/baseline.md)
+开发检查使用 Linux 和官方 SDK，正式评分仍由 Kaggle 执行，配置与判读见 [baseline 说明](../workflow/baseline.md)
 
 产物包括 summary.json、task_results.jsonl、patches/*.patch、test_output/*.log、traces/trace_<instance_id>.json 与 logs/*.log，统一收集到 output/baseline
 
@@ -68,10 +68,10 @@ case_wall_seconds另含本地执行包装和额外干净副本审核。trace_ela
 
 ##### 可操作的本地验证
 
-在 baojian 的 /mnt/data/haoyang/workspace/gemma4-developer-agent 执行，环境 conda activate agent，使用已有官方 31B 与四张 A6000；输出目录应尚无需要保留的结果
+使用有官方 SDK 和模型的 Linux GPU 环境，选择新的输出目录
 
 ```bash
-python src/run_baseline.py --data data/competition --model data/models/31b --model-name gemma-4-31b-it-qat-w4a16-ct --tensor-parallel-size 4 --agent-dir output/research/budget-matched-control/config --task-id requests_7205 --seed 17 --output output/manual-validation/requests_7205
+python src/run_baseline.py --data dataset/competition --model model --model-name gemma-4-31b-it-qat-w4a16-ct --tensor-parallel-size 4 --agent-dir output/research/budget-matched-control/config --task-id requests_7205 --seed 17 --output output/manual-validation/requests_7205
 python src/check_patch.py --task-id requests_7205 --patch output/manual-validation/requests_7205/evaluation/patches/requests_7205.patch --output output/manual-validation/requests_7205/audit
 ```
 
@@ -83,7 +83,7 @@ python src/check_patch.py --task-id requests_7205 --patch output/manual-validati
 
 批量研究使用 src/run_experiments.py，参数与分类研究计划见 [优化台账](https://github.com/hA0oooooo/Gemma4-Developer-Agent/blob/d75693be80c6a6b15d1af23c271f03b7a9297d37/agent/research/optimizations.md)；不需要启动 Notebook 或正式提交即可获得本地反馈
 
-来源：agent/harness/official_guide.md §7–9，下载日期 2026-10-01
+来源：docs/harness/official_guide.md §7–9，下载日期 2026-10-01
 
 ##### 无需 GPU 的批量补丁复核
 

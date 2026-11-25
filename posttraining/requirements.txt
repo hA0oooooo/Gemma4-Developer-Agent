@@ -1,0 +1,6 @@
+# Keep the ROCm PyTorch supplied by the MI308X image.
+transformers==5.15.0
+compressed-tensors==0.15.0.1
+peft==0.19.1
+accelerate==1.12.0
+jinja2==3.1.6

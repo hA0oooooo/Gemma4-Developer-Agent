@@ -120,7 +120,7 @@ print(json.dumps(report))
 
 def run_behavior_check(task_id, patch_path, output):
     root = Path(__file__).resolve().parents[1]
-    data = root/"data/competition"
+    data = root/"dataset/competition"
     output = output.resolve()
     output.mkdir(parents=True)
     if task_id not in PROBES:

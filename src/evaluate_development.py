@@ -15,7 +15,7 @@ import time
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST = ROOT / "agent/research/development_set.json"
+MANIFEST = ROOT / "docs/research/development_set.json"
 MODEL = "gemma-4-31b-it-qat-w4a16-ct"
 ALLOWED_MODELS = {f"gemma-4-{size}-it-qat-w4a16-ct" for size in ("31b", "12b", "e4b", "e2b")}
 
@@ -38,7 +38,7 @@ def load_panel(path=MANIFEST):
 def task_inputs(task):
     prefix = task["repo"].split("/")[-1]
     stem = f"{prefix}_{task['base_commit']}"
-    return [ROOT / "data/competition" / name for name in [
+    return [ROOT / "dataset/competition" / name for name in [
         f"snapshots/{task['instance_id']}.tgz", f"graphs/{stem}.json", f"embeddings/{stem}.npz"]]
 
 
@@ -335,7 +335,7 @@ def execute_plan(plan, output, gpu, tensor_parallel_size, port):
 
     run_experiments.create_server = factory
     sys.argv = ["src/run_experiments.py", "--plan", str(plan), "--output", str(output),
-                "--model", str(ROOT / "data/models/31b"), "--tensor-parallel-size", str(tensor_parallel_size),
+                "--model", str(ROOT / "model"), "--tensor-parallel-size", str(tensor_parallel_size),
                 "--port", str(port), "--check-service-health"]
     run_experiments.main()
 
@@ -350,7 +350,7 @@ def run(args, panel):
                for path in task_inputs(task) if not path.is_file()]
     assert not missing, f"Run prepare first; missing inputs: {missing}"
     metadata = {task["instance_id"]: task for task in map(json.loads,
-                (ROOT / "data/competition/tasks.jsonl").read_text().splitlines())}
+                (ROOT / "dataset/competition/tasks.jsonl").read_text().splitlines())}
     for task in panel["tasks"]:
         current = metadata[task["instance_id"]]
         assert current["base_commit"] == task["base_commit"] and current["repo"] == task["repo"]
@@ -388,7 +388,7 @@ def run(args, panel):
     assert len(gpus) == 1 or args.tensor_parallel_size == 1
     settings = {"cohort_sha256": digest(args.manifest),
                 "environment_review_sha256": digest(environment) if environment.exists() else None,
-                "task_data_sha256": digest(ROOT / "data/competition/tasks.jsonl"),
+                "task_data_sha256": digest(ROOT / "dataset/competition/tasks.jsonl"),
                 "formal_zip_sha256_before": digest(formal_zip) if formal_zip.exists() else None,
                 "model": MODEL, "local_profile": "A6000,TP1 default,eager,Triton,cache/compaction matching official guide section 7.2; subprocess not proven identical to scoring Docker",
                 "gpu": args.gpu, "tensor_parallel_size": args.tensor_parallel_size, "port": args.port,
@@ -433,7 +433,7 @@ def run(args, panel):
                    "process_seconds": round(time.perf_counter() - started, 3),
                    "formal_zip_unchanged": (digest(formal_zip) if formal_zip.exists() else None) == settings["formal_zip_sha256_before"],
                    "environment_review_unchanged": (digest(environment) if environment.exists() else None) == settings["environment_review_sha256"],
-                   "task_data_unchanged": digest(ROOT / "data/competition/tasks.jsonl") == settings["task_data_sha256"],
+                   "task_data_unchanged": digest(ROOT / "dataset/competition/tasks.jsonl") == settings["task_data_sha256"],
                    "core_unchanged": all(digest(ROOT / "src" / name) == value for name, value in settings["core_sha256"].items())}
         (output / "execution.json").write_text(json.dumps(receipt, indent=2) + "\n")
         report(output)

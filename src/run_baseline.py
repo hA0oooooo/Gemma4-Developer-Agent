@@ -3,7 +3,7 @@
 Copy submission/, start vLLM, install task dependencies,
 and invoke the official Evaluator. Budgets come from submission/eval_config.yaml;
 the organizer's inference.py source is not available locally. See
-agent/workflow/baseline.md for configuration and verification boundaries.
+docs/workflow/baseline.md for configuration and verification boundaries.
 """
 
 import argparse
@@ -176,10 +176,10 @@ def baseline_runtime(sample: Path) -> dict:
     return yaml.safe_load((sample / "eval_config.yaml").read_text())["evaluation"]
 
 
-def driver_library_dir(data: Path) -> str:
+def driver_library_dir() -> str:
     """Use a user-level NVML library only when it matches the loaded kernel."""
     kernel = Path("/proc/driver/nvidia/version")
-    compat = data.parent / "nvidia"
+    compat = Path(__file__).resolve().parents[1] / "cache" / "nvidia"
     if kernel.is_file():
         version = re.search(r"\b\d{3}\.\d+\.\d+\b", kernel.read_text())
         library = compat / "libnvidia-ml.so.1"
@@ -275,7 +275,7 @@ def prepare_case(args):
         "enforce_eager": not getattr(args, "compiled_execution", False),
         "prefix_caching": not getattr(args, "disable_prefix_cache", False),
         "max_model_len": 32768,
-        "nvidia_lib_dir": driver_library_dir(args.data),
+        "nvidia_lib_dir": driver_library_dir(),
         "context_cache": {"min_tokens": 2048, "ttl_seconds": 1800,
                           "cache_intervals": 10},
         "events_compaction": {"compaction_interval": 15, "overlap_size": 2,
@@ -310,7 +310,7 @@ def create_server(args, model_name, adapters):
         max_lora_rank=max(ranks) if ranks else 128,
         gpu_memory_utilization=0.80,
         startup_timeout=1800,
-        nvidia_lib_dir=driver_library_dir(args.data),
+        nvidia_lib_dir=driver_library_dir(),
         extra_args=["--served-model-name", model_name,
                     "--max-num-seqs", "16",
                     *([] if getattr(args, "compiled_execution", False) else ["--enforce-eager"]),

@@ -6,21 +6,20 @@ SHA256 baea5d6b2c006d4ac758f79b5cfb2c500eefa84e08b37cc1f220e2a72ccf7563
 
 本次仅整理代码与文档，没有重新评分，既有官方与本地结论见[Harness收尾](../research/harness_closeout.md)
 旧Skill配置与源码通过Git版本effbee5查阅，不是当前默认方案
-旧提交历史全文保留于同归档目录的 agent/workflow/baseline.md；原始正式回执仍在output/research各研究目录
+历史回执随实验归档保存
 
 ##### CPU检查与打包
 
-在仓库根目录，使用 /mnt/data/haoyang/miniconda3/envs/agent/bin/python
+在装有官方 SDK 的 Linux 环境，从仓库根目录执行
 
 ```bash
 export LITELLM_LOCAL_MODEL_COST_MAP=True
-python -m pyflakes src/*.py
-python -m unittest discover -s src -p 'test_*.py'
+python -m pyflakes src/*.py posttraining/*.py
 python src/build_submission.py --output output/packages/review.zip
 ```
 
 打包执行官方schema校验，不启动Gemma、不调用Kaggle
-必须显式指定新输出路径，不能覆盖两个受保护旧ZIP
+必须显式指定新输出路径，不能覆盖历史归档的 ZIP
 重新压缩的ZIP不保证容器hash相同，内部四文件应逐字节匹配原0.17包
 
 ##### 真实评测与独立复核
@@ -28,14 +27,12 @@ python src/build_submission.py --output output/packages/review.zip
 单题入口src/run_baseline.py，配对入口src/evaluate_development.py，补丁独立复核入口src/check_patch.py
 模型、任务、输入、依赖与资源准备见[环境工作流](official_starter.md)，结果判读与环境资格见[本地检查](local_check.md)
 旧30题是开发熟题，重新运行不产生独立验收
-src/run_local_mock.py只检验接线，不代表Gemma能力；打包和CPU回归通过也不是修复分数
 
 ##### 正式提交
 
 src/submit.py必须显式 --file 与 --message
 只有用户授权新方案且完整验收通过时才提交一次，先核对账户、额度、待评分、整批12小时预算和包身份
 状态不明先查记录，不自动重发；不能使用排行榜反复试探来选择策略
-本轮整理不调用提交入口
 
 ##### 已有正式比较
 

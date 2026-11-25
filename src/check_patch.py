@@ -20,7 +20,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    data = root / "data" / "competition"
+    data = root / "dataset" / "competition"
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     (output / "junit.xml").unlink(missing_ok=True)

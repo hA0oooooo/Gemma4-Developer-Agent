@@ -1,0 +1,133 @@
+"""Prepare one MI308X training or RTX 4090 serving check. Add --submit to run."""
+
+import argparse
+import configparser
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import tempfile
+
+from nebula_entry import DEADLINE_SECONDS, MODEL
+
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_CONFIG = HERE.parent / ".venv/nebula.json"
+# nebula-cli 0.1.3 constructs its OSS SDK without HTTPS enabled.
+HTTPS_UPLOAD = """
+const Module = require("node:module");
+const load = Module._load;
+Module._load = function(name, ...rest) {
+  const lib = load.call(this, name, ...rest);
+  if (name !== "ali-oss" || typeof lib !== "function") return lib;
+  return new Proxy(lib, {
+    construct(target, [options, ...args], derived) {
+      return Reflect.construct(target, [{...options, secure: true}, ...args], derived);
+    }
+  });
+};
+"""
+
+
+def relative_input(value):
+    path = PurePosixPath(value)
+    if path.is_absolute() or ".." in path.parts or not path.parts or ":" in value:
+        raise argparse.ArgumentTypeError("Use a path relative to the project's OSS directory")
+    return str(path)
+
+
+def stage_job(stage, job, cluster, storage):
+    package = stage / "posttraining"
+    package.mkdir(parents=True)
+    files = ("requirements.txt", "train.py") if job["stage"] == "train" else ("check_serving.py",)
+    for name in ("nebula_entry.py", *files):
+        shutil.copyfile(HERE / name, package / name)
+    (package / "job.json").write_text(json.dumps(job, indent=2))
+    (package / "storage.json").write_text(json.dumps(storage, indent=2))
+    (stage / "cluster.json").write_text(json.dumps(cluster))
+
+
+def submit(stage, job, config, profile):
+    # Pass mount credentials to Nebula through a private file outside the source tree.
+    credentials_file = configparser.ConfigParser(interpolation=None)
+    credentials_file.read(Path.home() / ".ossutilconfig")
+    credentials = credentials_file["default"] if credentials_file.has_section("default") else {}
+    key_id = os.environ.get("OSS_ACCESS_ID") or credentials.get("accesskeyid")
+    secret = os.environ.get("OSS_ACCESS_KEY") or credentials.get("accesskeysecret")
+    if not key_id or not secret:
+        raise ValueError("OSS_ACCESS_ID and OSS_ACCESS_KEY, or an authenticated ossutil profile, are required")
+    https = stage.parent / "https.cjs"
+    https.write_text(HTTPS_UPLOAD)
+    cli = Path(shutil.which("nebula-cli") or "nebula-cli").resolve(strict=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=stage.parent) as properties:
+        properties.write(f"oss_access_id={key_id}\noss_access_key={secret}\n")
+        properties.flush()
+        command = ["node", "--require", str(https), str(cli), "run", "mdl",
+                   f"--nebula_project={profile['project']}", f"--queue={profile['queue']}",
+                   "--nebula_work_dir=" + str(stage), f"--entry={config['python']} -u posttraining/nebula_entry.py",
+                   "--algo_name=pytorch280", f"--custom_docker_image={profile['image']}", "--job_name=" + job["name"], "--worker_count=1",
+                   "--file.cluster_file=cluster.json", "--max_failover_times=0", "--enable_oss_cache=false",
+                   "--ignore=xdl_config_*.json",
+                   f"--oss_bucket={config['oss_bucket']}",
+                   f"--oss_endpoint={config['oss_endpoint']}", "--property_file=" + properties.name]
+        result = subprocess.run(command, cwd=stage, capture_output=True, text=True, timeout=240)
+    found = re.search(r"Instance started:\s*([a-f\d]{32})\b", result.stdout, re.I)
+    if result.returncode or not found:
+        raise RuntimeError(f"No confirmed task ID. Check Nebula job {job['name']} before retrying")
+    print(json.dumps({"job": job["name"], "task_id": found.group(1)}))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--name", required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--train", type=relative_input, help="dataset/<release>/train.jsonl")
+    target.add_argument("--adapter", type=relative_input, help="Sealed adapter directory under model/adapters/")
+    parser.add_argument("--train-sha256")
+    parser.add_argument("--steps", type=int, help="Training updates, from 1 to 48 (default 2)")
+    parser.add_argument("--serving-env", type=relative_input, help="Linux conda-pack archive with Kaggle serving dependencies")
+    parser.add_argument("--serving-env-sha256")
+    parser.add_argument("--wheelhouse", type=relative_input, help="Optional offline Python wheels, relative to OSS root")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
+                        help="Local deployment settings (defaults to .venv/nebula.json)")
+    parser.add_argument("--discard-output", action="store_true",
+                        help="Keep successful verification artifacts only for the duration of the job")
+    parser.add_argument("--submit", action="store_true")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", args.name):
+        parser.error("Use a short, unique alphanumeric job name")
+    if args.train:
+        if not args.train.startswith("dataset/") or not re.fullmatch(r"[0-9a-f]{64}", args.train_sha256 or ""):
+            parser.error("Training requires a dataset/ input and its lowercase SHA-256")
+        steps = 2 if args.steps is None else args.steps
+        if not 1 <= steps <= 48:
+            parser.error("Training accepts between 1 and 48 updates")
+        if args.serving_env or args.serving_env_sha256:
+            parser.error("A CUDA serving environment is used only for the 4090 check")
+        job = {"stage": "train", "name": args.name, "train": args.train, "train_sha256": args.train_sha256, "steps": steps,
+               "wheelhouse": args.wheelhouse}
+    else:
+        if not args.adapter.startswith("model/adapters/") or not args.serving_env:
+            parser.error("Serving requires a model/adapters/ release and a pinned CUDA runtime archive")
+        if not re.fullmatch(r"[0-9a-f]{64}", args.serving_env_sha256 or "") or args.wheelhouse or args.train_sha256 or args.steps is not None:
+            parser.error("Serving expects --serving-env-sha256 and uses only the packed CUDA environment")
+        job = {"stage": "serve", "name": args.name, "adapter": args.adapter, "serving_env": args.serving_env,
+               "serving_env_sha256": args.serving_env_sha256}
+    if args.discard_output:
+        job["discard_output"] = True
+    config = json.loads(args.config.read_text())
+    profile = config["profiles"][job["stage"]]
+    storage = {key: config[key] for key in ("mount", "oss_root")}
+    with tempfile.TemporaryDirectory(prefix="gemma-nebula-") as folder:
+        stage = Path(folder) / "code"
+        stage_job(stage, job, profile["cluster"], storage)
+        print(json.dumps({"submit": args.submit, "cluster": profile["cluster"], "model": MODEL, "job": job,
+                          "entry_deadline_seconds": DEADLINE_SECONDS[job["stage"]]}, ensure_ascii=False), flush=True)
+        if args.submit:
+            submit(stage, job, config, profile)
+
+
+if __name__ == "__main__":
+    main()

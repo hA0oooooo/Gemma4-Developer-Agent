@@ -19,7 +19,7 @@ COMPETITION = "gemma-4-developer-agent"
 
 
 def prepare_nvml(version):
-    target = ROOT / "data" / "nvidia"
+    target = ROOT / "cache" / "nvidia"
     library_name = f"libnvidia-ml.so.{version}"
     if (target / library_name).exists():
         return
@@ -37,7 +37,7 @@ def prepare_nvml(version):
         subprocess.run(["sh", str(package), "--extract-only", "--target",
                         str(work / "extracted")], check=True, stdout=subprocess.DEVNULL)
         library = next((work / "extracted").rglob(library_name))
-        target.mkdir(exist_ok=True)
+        target.mkdir(parents=True, exist_ok=True)
         shutil.copy2(library, target / library_name)
         link = target / "libnvidia-ml.so.1"
         link.unlink(missing_ok=True)
@@ -48,7 +48,7 @@ def main():
     configure_kaggle_network()
     parser = argparse.ArgumentParser()
     parser.add_argument("--task-id", default="fastapi_15661")
-    parser.add_argument("--model-name", default="gemma-4-12b-it-qat-w4a16-ct")
+    parser.add_argument("--model-name", default="gemma-4-31b-it-qat-w4a16-ct")
     parser.add_argument("--model-dir", type=Path)
     parser.add_argument("--model-version", type=int, default=2)
     parser.add_argument("--task-only", action="store_true")
@@ -59,7 +59,7 @@ def main():
         print("User-level NVML ready")
         return
     api = KaggleApi()
-    data = ROOT / "data" / "competition"
+    data = ROOT / "dataset" / "competition"
 
     def authenticate():
         if not getattr(api, "_authenticated", False):
@@ -96,12 +96,12 @@ def main():
         list(pool.map(download, inputs))
 
     if not args.task_only:
-        wheelhouse = ROOT / "data" / "wheelhouse"
+        wheelhouse = ROOT / "cache" / "wheelhouse"
         if not (wheelhouse / "swegemma-0.2.11-py3-none-any.whl").exists():
             authenticate()
             api.dataset_download_files("metric/gemma-4-developer-agent-wheelhouse",
                                        path=str(wheelhouse), unzip=True, quiet=True)
-        model = args.model_dir or ROOT / "data" / "models" / args.model_name.split("-")[2]
+        model = args.model_dir or ROOT / "model"
         source = f"google/gemma-4/Other/{args.model_name}/{args.model_version}"
         record = model / "source.json"
         if record.exists() and json.loads(record.read_text())["kaggle_model"] != source:
