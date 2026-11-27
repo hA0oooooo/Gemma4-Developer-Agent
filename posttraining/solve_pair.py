@@ -1,4 +1,4 @@
-"""Compare both arms of the frozen Harness on external issues on a GPU + Docker host."""
+"""Compare the frozen Harness with a candidate adapter or Harness."""
 
 import argparse
 import asyncio
@@ -15,6 +15,7 @@ import time
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
+from check_serving import api
 from nebula_entry import MODEL_SHA256
 
 
@@ -37,12 +38,19 @@ def digest(path):
 
 def solver_snapshot(archive, row, output):
     # The solver receives only the base checkout. Strip the codeload wrapping directory.
-    root = row["repo"].split("/")[-1] + "-" + row["base_commit"]
+    root = None
+    commit_suffix = "-" + row["base_commit"]
     with tarfile.open(archive, "r:gz") as src, tarfile.open(output, "w:gz") as dst:
         for member in src:
             path = PurePosixPath(member.name)
-            if path.is_absolute() or not path.parts or path.parts[0] != root or ".." in path.parts:
+            if path.is_absolute() or not path.parts or ".." in path.parts:
                 raise ValueError("Unexpected path in pinned source archive")
+            if root is None:
+                root = path.parts[0]
+                if not root.endswith(commit_suffix):
+                    raise ValueError("Source archive root has a different base commit")
+            if path.parts[0] != root:
+                raise ValueError("Source archive contains more than one root")
             if len(path.parts) == 1:
                 continue
             if ".git" in path.parts:
@@ -57,11 +65,13 @@ def solver_snapshot(archive, row, output):
             dst.addfile(member, src.extractfile(member) if member.isfile() else None)
 
 
-def configs(output, adapter):
+def configs(output, adapter, harness=None):
     base = ROOT / "submission"
     hashes = {str(p.relative_to(base)): digest(p) for p in base.rglob("*") if p.is_file()}
     if hashes != FROZEN:
         raise ValueError("Restore the scored 0.17 configuration before making this comparison")
+    if harness is not None:
+        return {"base": base, "adapter": harness}
     candidate = output / "candidate"
     shutil.copytree(base, candidate)
     dest = candidate / "adapters/repair"
@@ -84,12 +94,19 @@ async def run_one(args, row, snapshot, directory, models, agent_dir, manifest):
 
     config = EvalConfig(tasks_path=args.solver, snapshots_dir=snapshot.parent, results_dir=directory,
         submission_dir=agent_dir, models=models, adapter_manifest=manifest, display_mode="quiet",
-        sandbox="docker", image=args.image, generation_constraints=execution_seed_constraints(args.seed),
+        sandbox="subprocess" if args.dependencies else "docker", image=args.image,
+        generation_constraints=execution_seed_constraints(args.seed),
         context_cache_config=ContextCacheConfig(min_tokens=2048, ttl_seconds=1800, cache_intervals=10),
         events_compaction_config=EventsCompactionConfig(compaction_interval=15, overlap_size=2,
             token_threshold=14336, event_retention_size=5), **baseline_runtime(agent_dir))
-    docker = ContainerManager(ContainerConfig(image=args.image, network_mode="none",
-        timeout_seconds=config.harness.command_timeout_seconds))
+    if args.launcher:
+        from isolated_workspace import IsolatedWorkspace
+
+        docker = IsolatedWorkspace(args.launcher, Path(args.image), directory,
+                                   config.harness.command_timeout_seconds, args.dependencies)
+    else:
+        docker = ContainerManager(ContainerConfig(image=args.image, network_mode="none",
+            timeout_seconds=config.harness.command_timeout_seconds))
     started = time.monotonic()
     try:
         patch, error, trace = await run_agent_sandbox(docker, config, Task(**row), snapshot)
@@ -124,7 +141,7 @@ def prepare_cases(args, parser):
     if not entries or len({e["instance_id"] for e in entries}) != len(entries):
         parser.error("a plan needs distinct task IDs")
     for entry in entries:
-        if set(entry) != {"instance_id", "archive", "archive_sha256", "image"}:
+        if set(entry) - {"dependencies"} != {"instance_id", "archive", "archive_sha256", "image"}:
             raise ValueError("Plan entries must contain only a task ID, the archive and hash, and an image")
         row = by_id[entry["instance_id"]]
         if row.keys() != {"instance_id", "repo", "base_commit", "problem_statement"}:
@@ -132,24 +149,25 @@ def prepare_cases(args, parser):
         archive = Path(entry["archive"])
         if digest(archive) != entry["archive_sha256"]:
             raise ValueError(f"Source archive checksum mismatch: {row['instance_id']}")
-        image = subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", entry["image"]],
-                                        text=True).strip()
+        image = entry["image"] if args.launcher else subprocess.check_output(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", entry["image"]], text=True).strip()
         directory = args.output / row["instance_id"] if args.plan else args.output
         directory.mkdir(parents=True, exist_ok=not args.plan)
         snapshot = directory / "source.tgz"
         solver_snapshot(archive, row, snapshot)
-        yield row, snapshot, directory, image, entry["archive_sha256"]
+        yield row, snapshot, directory, image, entry["archive_sha256"], entry.get("dependencies")
 
 
 def run_pair(args, case, directories, manifests, models, protocol):
-    row, snapshot, output, image, archive_hash = case
+    row, snapshot, output, image, archive_hash, dependencies = case
     order = sorted(directories)
     random.Random(f"{row['instance_id']}/{args.seed}").shuffle(order)
     report = dict(protocol, instance_id=row["instance_id"], image=image, order=order,
                   archive_sha256=archive_hash, arms={})
     receipt = output / "pair.json"
     receipt.write_text(json.dumps(report, indent=2))
-    options = SimpleNamespace(solver=args.solver, seed=args.seed, image=image)
+    options = SimpleNamespace(solver=args.solver, seed=args.seed, image=image, launcher=args.launcher,
+                              dependencies=dependencies)
     for arm in order:
         directory = output / arm
         directory.mkdir()
@@ -165,13 +183,18 @@ def run_pair(args, case, directories, manifests, models, protocol):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("solver", "adapter", "model", "output"):
+    for arg in ("solver", "model", "output"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    candidate = parser.add_mutually_exclusive_group(required=True)
+    candidate.add_argument("--adapter", type=Path)
+    candidate.add_argument("--harness", type=Path)
     parser.add_argument("--plan", type=Path, help="JSON list of task IDs with archive, archive_sha256 and image")
     parser.add_argument("--instance-id")
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--archive-sha256")
     parser.add_argument("--image", help="Frozen dependency-only Docker image without task history or answers")
+    parser.add_argument("--launcher", type=Path, help="Use offline rootfs directories and this namespace launcher")
+    parser.add_argument("--checkpoint-dir", type=Path, help="Retain completed cases on mounted storage")
     parser.add_argument("--port", type=int, default=8123)
     parser.add_argument("--seed", type=int, default=17)
     args = parser.parse_args()
@@ -181,7 +204,7 @@ def main():
     if digest(args.model / "model.safetensors") != MODEL_SHA256:
         raise ValueError("Model is not the frozen competition checkpoint")
     args.output.mkdir(parents=True, exist_ok=False)
-    directories = configs(args.output, args.adapter)
+    directories = configs(args.output, args.adapter, args.harness)
     cases = list(prepare_cases(args, parser))
     manifests = {}
     for label, directory in directories.items():
@@ -191,18 +214,52 @@ def main():
                            data=ROOT / "dataset/competition"), MODEL_NAMES[0], manifests["adapter"])
     protocol = {"seed": args.seed, "model": str(args.model), "model_sha256": MODEL_SHA256,
                 "solver_sha256": digest(args.solver), "harness": FROZEN,
-                "adapter_sha256": {name: digest(args.adapter / name)
-                                   for name in ("adapter_config.json", "adapter_model.safetensors")}}
+                "sandbox": "namespace" if args.launcher else "docker"}
+    if args.adapter:
+        protocol["adapter_sha256"] = {name: digest(args.adapter / name)
+                                      for name in ("adapter_config.json", "adapter_model.safetensors")}
+    else:
+        protocol["candidate_harness"] = {str(path.relative_to(args.harness)): digest(path)
+                                         for path in args.harness.rglob("*") if path.is_file()}
     try:
         start = time.monotonic()
         server.start()
         protocol["server_startup_seconds"] = time.monotonic() - start
+        for name in (MODEL_NAMES[0], "repair") if args.adapter else (MODEL_NAMES[0],):
+            reply = api(server.base_url.rstrip("/") + "/chat/completions", {
+                "model": name, "messages": [{"role": "user", "content": "Reply with OK."}],
+                "max_tokens": 64, "temperature": 0, "seed": args.seed, "thinking_token_budget": 16,
+                "chat_template_kwargs": {"enable_thinking": True},
+            })
+            if reply["model"] != name or not reply["usage"]["completion_tokens"]:
+                raise ValueError(f"No completion from native serving alias {name}")
+        if args.checkpoint_dir:
+            (args.checkpoint_dir / "progress.json").write_text(json.dumps(
+                {"phase": "evaluating", "completed_cases": 0, "total_cases": len(cases)}))
         models = server.create_model_registry(aliases={MODEL_NAMES[0]: MODEL_NAMES[0]}, model_prefix="openai/",
                                                api_key=os.environ.get("LOCAL_API_KEY", "EMPTY"))
-        if "repair" not in models:
+        if args.adapter and "repair" not in models:
             raise ValueError("Competition SDK did not register the candidate alias")
-        complete = [run_pair(args, case, directories, manifests, models, protocol) for case in cases]
+        complete = []
+        for case in cases:
+            complete.append(run_pair(args, case, directories, manifests, models, protocol))
+            if args.checkpoint_dir:
+                directory = case[2]
+                checkpoint = args.checkpoint_dir / case[0]["instance_id"]
+                names = ("pair.json", "base/agent.patch", "base/trace.json",
+                         "adapter/agent.patch", "adapter/trace.json",
+                         *(f"{side}/logs/{case[0]['instance_id']}.log" for side in ("base", "adapter")))
+                for name in names:
+                    source = directory / name
+                    if source.is_file():
+                        target = checkpoint / name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(source, target)
+                (args.checkpoint_dir / "progress.json").write_text(json.dumps(
+                    {"phase": "evaluating", "completed_cases": len(complete), "total_cases": len(cases)}))
     finally:
+        if args.checkpoint_dir and Path(server.log_path).is_file():
+            shutil.copyfile(server.log_path, args.checkpoint_dir / "server.log")
         server.stop()
     if not all(complete):
         raise RuntimeError(f"Incomplete pair, see {args.output}")

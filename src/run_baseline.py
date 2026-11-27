@@ -304,6 +304,7 @@ def create_server(args, model_name, adapters):
         model=str(args.model), tensor_parallel_size=args.tensor_parallel_size,
         port=getattr(args, "port", 8000),
         tool_call_parser="gemma4", reasoning_parser="gemma4",
+        reasoning_config={"reasoning_start_str": "<|channel>", "reasoning_end_str": "<channel|>"},
         default_chat_template_kwargs={"enable_thinking": True},
         dtype="auto", max_model_len=32768,
         enable_lora=bool(adapter_map), max_loras=max(1, len(adapter_map)),

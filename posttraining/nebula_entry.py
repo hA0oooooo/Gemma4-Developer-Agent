@@ -32,6 +32,16 @@ VLLM_RECORD_SHA256 = "8bf8c7d1bd2481944a13829243c81bc4e93cf522bea4f9fc002f20a0eb
 DEADLINE_SECONDS = {"train": 50 * 60, "serve": 30 * 60}
 
 
+def deadline_seconds(job):
+    if job["stage"] == "opd":
+        return job["seconds"]
+    if job.get("scaling_panel"):
+        return 60 * 60
+    if job.get("first_turn_panel"):
+        return 80 * 60
+    return job.get("pair_minutes", 300) * 60 if job.get("panel") else DEADLINE_SECONDS[job["stage"]]
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -111,6 +121,19 @@ def stage_model(scratch, mount):
     return model
 
 
+def stage_adapter(release, adapter):
+    record = json.loads((release / "READY.json").read_text())
+    if record.get("deployment_model_sha256", record.get("model_sha256")) != MODEL_SHA256:
+        raise ValueError("Adapter release does not pin the competition deployment base")
+    adapter.mkdir()
+    for name in ("adapter_config.json", "adapter_model.safetensors"):
+        target = adapter / name
+        shutil.copyfile(release / name, target)
+        if sha256(target) != record["sha256"][name]:
+            raise ValueError(f"Training release differs: {name}")
+    return adapter
+
+
 def train(request, scratch, mount, oss_root):
     training_data = scratch / "train.jsonl"
     shutil.copyfile(mount / request["train"], training_data)
@@ -119,7 +142,18 @@ def train(request, scratch, mount, oss_root):
     model = stage_model(scratch, mount)
     adapter = scratch / "adapter"
     command = [sys.executable, "-u", str(HERE / "train.py"), "--model", str(model),
-               "--train", str(training_data), "--output", str(adapter), "--steps", str(request["steps"]), "--max-length", "2304"]
+               "--train", str(training_data), "--output", str(adapter), "--steps", str(request["steps"]),
+               "--max-length", str(request.get("max_length", 2304)), "--alpha", str(request.get("alpha", 16))]
+    if request.get("lr") is not None:
+        command += ["--lr", str(request["lr"])]
+    if request.get("preserve"):
+        preservation = mount / request["preserve"]
+        if sha256(preservation) != request["preserve_sha256"]:
+            raise ValueError("Preservation data differs")
+        command += ["--preserve", str(preservation)]
+    if request.get("init_adapter"):
+        initial = stage_adapter(mount / request["init_adapter"], scratch / "initial-adapter")
+        command += ["--init-adapter", str(initial)]
     os.environ.update(HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", TOKENIZERS_PARALLELISM="false")
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
         last = ""
@@ -194,21 +228,101 @@ def user_namespaces():
     return {"available": result.returncode == 0, "reason": result.stderr.strip()}
 
 
+def fetch_verified(mount, artifact, local):
+    source = mount / artifact["path"]
+    shutil.copyfile(source, local)
+    if sha256(local) != artifact["sha256"]:
+        raise ValueError(f"Checksum mismatch: {artifact['path']}")
+    return local
+
+
+def unpack_root(mount, artifact, path):
+    archive = fetch_verified(mount, artifact, path.with_suffix(".tar.gz"))
+    path.mkdir()
+    subprocess.run(["tar", "-xzf", str(archive), "--no-same-owner", "-C", str(path)], check=True)
+    archive.unlink()
+    return path
+
+
+def paired_inputs(request, manifest, scratch, mount):
+    cases = manifest["cases"]
+    limit = 24 if request.get("panel") else 1
+    if not 1 <= len(cases) <= limit:
+        raise ValueError("Unexpected number of cases in frozen manifest")
+    launcher = unpack_root(mount, manifest["launcher"], scratch / "launcher")
+    rootfs = {name: unpack_root(mount, archive, scratch / f"root-{i}")
+              for i, (name, archive) in enumerate(manifest["rootfs"].items())}
+    for root in rootfs.values():
+        for directory in ("workspace", "tmp", "var/tmp", "deps", "case-deps", "root", "run", "dev"):
+            (root / directory).mkdir(parents=True, exist_ok=True)
+    solver = fetch_verified(mount, manifest["solver"], scratch / "solver.jsonl")
+    entries = []
+    for i, case in enumerate(cases):
+        local = fetch_verified(mount, case["source"], scratch / f"source-{i}.tar.gz")
+        entries.append({"instance_id": case["instance_id"], "archive": str(local),
+                        "archive_sha256": case["source"]["sha256"], "image": str(rootfs[case["rootfs"]])})
+        if case.get("dependencies"):
+            entries[-1]["dependencies"] = str(unpack_root(mount, case["dependencies"], scratch / f"deps-{i}"))
+    plan = scratch / "pairs.json"
+    plan.write_text(json.dumps(entries))
+    wheels = scratch / "compat-wheels"
+    wheels.mkdir()
+    for wheel in manifest.get("host_wheels", []):
+        fetch_verified(mount, wheel, wheels / Path(wheel["path"]).name)
+    return launcher, rootfs[cases[0]["rootfs"]], solver, plan, sorted(wheels.glob("*.whl"))
+
+
+def paired_run(request, inputs, scratch, destination, os_uri, python, model, adapter, env):
+    launcher, _, solver, plan, _ = inputs
+    output = scratch / "evaluation"
+    command = [python, "-u", str(HERE / "solve_pair.py"), "--model", str(model),
+               "--launcher", str(launcher), "--solver", str(solver), "--plan", str(plan),
+               "--output", str(output), "--checkpoint-dir", str(destination)]
+    if request.get("harness"):
+        command += ["--harness", str(HERE.parent / "candidate")]
+    else:
+        command += ["--adapter", str(adapter)]
+    completed = subprocess.run(command, env=env)
+    hashes = {}
+    for name in ("pair.json", "agent.patch", "trace.json", "serving.json", "*.log"):
+        sources = list(output.rglob(name)) if name != "serving.json" else [scratch / name]
+        for source in sources:
+            path = source.relative_to(output) if name != "serving.json" else Path(name)
+            target = destination / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            hashes[str(path)] = sha256(source)
+            if not target.is_file():
+                shutil.copyfile(source, target)
+            if sha256(target) != hashes[str(path)]:
+                raise IOError(f"Readback differs: {path}")
+    if (destination / "server.log").is_file():
+        hashes["server.log"] = sha256(destination / "server.log")
+    receipt = {"job": request, "returncode": completed.returncode, "sha256": hashes}
+    (destination / "result.json").write_text(json.dumps(receipt))
+    print(json.dumps({"paired_evaluation": os_uri, "returncode": completed.returncode}),
+          flush=True)
+    completed.check_returncode()
+
+
 def serve(request, scratch, mount, oss_root):
+    manifest = None
+    if request.get("pair"):
+        manifest = json.loads(fetch_verified(mount, request["pair"], scratch / "panel.json").read_text())
+        relative_result = Path("output/posttraining") / request["name"] / uuid.uuid4().hex
+        destination = mount / relative_result
+        destination.mkdir(parents=True, exist_ok=False)
+        (destination / "progress.json").write_text(json.dumps({"phase": "runtime"}))
     docker = local_docker()
     namespaces = user_namespaces()
     print(json.dumps({"local_docker": docker, "user_namespaces": namespaces}), flush=True)
-    release = mount / request["adapter"]
-    record = json.loads((release / "READY.json").read_text())
-    if record["model_sha256"] != MODEL_SHA256:
-        raise ValueError("Training release refers to a different base model")
-    adapter = scratch / "adapter"
-    adapter.mkdir()
-    for name in ("adapter_config.json", "adapter_model.safetensors"):
-        target = adapter / name
-        shutil.copyfile(release / name, target)
-        if sha256(target) != record["sha256"][name]:
-            raise ValueError(f"Training release differs: {name}")
+    adapter = None
+    if request.get("harness"):
+        candidate = HERE.parent / "candidate"
+        hashes = {str(path.relative_to(candidate)): sha256(path) for path in candidate.rglob("*") if path.is_file()}
+        if hashes != request["harness"]:
+            raise ValueError("Candidate Harness differs from the frozen files")
+    else:
+        adapter = stage_adapter(mount / request["adapter"], scratch / "adapter")
     archive = mount / request["serving_env"]
     if sha256(archive) != request["serving_env_sha256"]:
         raise ValueError("CUDA serving runtime archive SHA-256 differs")
@@ -217,12 +331,48 @@ def serve(request, scratch, mount, oss_root):
     subprocess.run(["tar", "-xzf", str(archive), "-C", str(environment)], check=True)
     python = str(environment / "bin/python")
     subprocess.run([python, str(environment / "bin/conda-unpack")], check=True)
-    env = dict(os.environ, PATH=str(environment / "bin") + ":" + os.environ["PATH"], HF_HUB_OFFLINE="1")
+    env = dict(os.environ, PATH=str(environment / "bin") + ":" + os.environ["PATH"],
+               HF_HUB_OFFLINE="1", LITELLM_LOCAL_MODEL_COST_MAP="True")
     subprocess.run([python, str(Path(__file__).resolve()), "check-runtime", str(environment)], check=True, env=env)
+    if manifest:
+        (destination / "progress.json").write_text(json.dumps({"phase": "staging_model"}))
     model = stage_model(scratch, mount)
+    inputs = paired_inputs(request, manifest, scratch, mount) if manifest else None
+    if inputs:
+        _, _, _, _, wheels = inputs
+        if wheels:
+            compat = scratch / "compatible-wheels"
+            subprocess.run([python, "-m", "pip", "install", "--disable-pip-version-check", "--no-index",
+                            "--no-deps", "--target", str(compat), *map(str, wheels)], check=True, env=env)
+            env["PYTHONPATH"] = str(compat)
     output = scratch / "serving.json"
-    subprocess.run([python, "-u", str(HERE / "check_serving.py"), "--model", str(model), "--adapter", str(adapter),
-                    "--output", str(output)], check=True, env=env)
+    if request.get("harness"):
+        output.write_text(json.dumps({"model_sha256": MODEL_SHA256, "vllm_wheel_sha256": VLLM_WHEEL_SHA256,
+                                      "candidate_harness": request["harness"], "adapter": None}))
+        (destination / "progress.json").write_text(json.dumps({"phase": "evaluating"}))
+        paired_run(request, inputs, scratch, destination, oss_root + relative_result.as_posix(),
+                   python, model, adapter, env)
+        (destination / "progress.json").write_text(json.dumps({"phase": "finished"}))
+        return
+    if manifest and manifest.get("serving_evidence"):
+        proof = json.loads(fetch_verified(mount, manifest["serving_evidence"],
+                                           scratch / "serving-evidence.json").read_text())
+        if (proof["model_sha256"] != MODEL_SHA256 or proof["adapter_sha256"] != record["sha256"] or
+                proof["vllm_wheel_sha256"] != VLLM_WHEEL_SHA256 or not proof["serving"]["adapter_effect_verified"]):
+            raise ValueError("Existing deployment proof does not match the request")
+        output.write_text(json.dumps(proof["serving"], allow_nan=False))
+    else:
+        command = [python, "-u", str(HERE / "check_serving.py"), "--model", str(model),
+                   "--adapter", str(adapter), "--output", str(output)]
+        if request.get("chat_probe"):
+            chat = fetch_verified(mount, request["chat_probe"], scratch / "chat.json")
+            fixture = json.loads(chat.read_text())
+            if bool(request.get("first_turn_panel") or request.get("scaling_panel")) != ("cases" in fixture):
+                raise ValueError("Chat request does not match the selected probe budget")
+            if bool(request.get("scaling_panel")) != ("alphas" in fixture):
+                raise ValueError("Chat request does not match the scaling probe")
+            command += ["--chat-probe", str(chat)]
+        subprocess.run(command, check=True, env=env)
     evidence = {"job": request, "model_sha256": MODEL_SHA256, "adapter_sha256": record["sha256"],
                 "vllm_wheel_sha256": VLLM_WHEEL_SHA256, "local_docker": docker,
                 "user_namespaces": namespaces, "serving": json.loads(output.read_text())}
@@ -238,6 +388,11 @@ def serve(request, scratch, mount, oss_root):
     print(json.dumps({"serving_check": oss_root + relative.as_posix()}), flush=True)
     if not evidence["serving"]["adapter_effect_verified"]:
         raise RuntimeError("Serving effect was inconclusive. Diagnostics are saved in the receipt.")
+    if inputs:
+        (destination / "progress.json").write_text(json.dumps({"phase": "evaluating"}))
+        paired_run(request, inputs, scratch, destination, oss_root + relative_result.as_posix(),
+                   python, model, adapter, env)
+        (destination / "progress.json").write_text(json.dumps({"phase": "finished"}))
 
 
 if __name__ == "__main__":
@@ -251,11 +406,13 @@ if __name__ == "__main__":
         train(job, Path(sys.argv[2]), mount, oss_root)
     elif sys.argv[1:2] == ["serve"]:
         serve(job, Path(sys.argv[2]), mount, oss_root)
+    elif sys.argv[1:2] == ["opd"]:
+        subprocess.run([sys.executable, "-u", str(HERE / "opd_worker.py")], check=True)
     elif sys.argv[1:2] == ["check-runtime"]:
         check_serving_runtime(Path(sys.argv[2]))
     else:
         with tempfile.TemporaryDirectory(prefix="gemma-job-") as work:
-            stage = "bootstrap" if job["stage"] == "train" else "serve"
+            stage = "bootstrap" if job["stage"] == "train" else job["stage"]
             exit_code = run_bounded([sys.executable, "-u", str(Path(__file__).resolve()), stage, work],
-                                    DEADLINE_SECONDS[job["stage"]])
+                                    deadline_seconds(job))
             sys.exit(exit_code)
