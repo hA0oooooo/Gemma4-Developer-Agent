@@ -47,6 +47,8 @@ def stage_job(stage, job, cluster, storage, harness=None):
              "opd": ("opd.py", "opd_worker.py")}[job["stage"]]
     for name in ("nebula_entry.py", *files):
         shutil.copyfile(HERE / name, package / name)
+    if job.get("function_sample"):
+        shutil.copyfile(HERE / "sample_functions.py", package / "sample_functions.py")
     if job.get("pair"):
         for name in ("solve_pair.py", "isolated_workspace.py"):
             shutil.copyfile(HERE / name, package / name)
@@ -103,13 +105,24 @@ def main():
     target.add_argument("--train", type=relative_input, help="dataset/<release>/train.jsonl")
     target.add_argument("--adapter", type=relative_input, help="Sealed adapter directory under model/adapters/")
     target.add_argument("--harness", type=Path, help="Local candidate Harness for a paired check")
+    target.add_argument("--function-sample", type=relative_input, help="Reviewed standalone function prompts")
+    parser.add_argument("--function-sample-sha256")
+    parser.add_argument("--function-sample-max-tokens", type=int, choices=(1536,))
+    parser.add_argument("--function-benchmark-minutes", type=int, choices=(60,))
+    parser.add_argument("--function-benchmark", action="store_true", help="Deterministic standalone evaluation")
+    parser.add_argument("--function-adapter", type=relative_input)
     parser.add_argument("--train-sha256")
-    parser.add_argument("--steps", type=int, help="Training updates, from 1 to 48 (default 2)")
+    parser.add_argument("--checkpoint-step", type=int)
+    parser.add_argument("--steps", type=int, help="Training updates (default 2)")
+    parser.add_argument("--standalone-scaling", action="store_true",
+                        help="Permit up to 512 updates on reviewed standalone function SFT")
     parser.add_argument("--lr", type=float, help="Training learning rate")
     parser.add_argument("--alpha", type=int)
     parser.add_argument("--max-length", type=int)
     parser.add_argument("--preserve", type=relative_input)
     parser.add_argument("--preserve-sha256")
+    parser.add_argument("--function-eval", type=relative_input)
+    parser.add_argument("--function-eval-sha256")
     parser.add_argument("--init-adapter", type=relative_input)
     parser.add_argument("--serving-env", type=relative_input, help="Linux conda-pack archive with Kaggle serving dependencies")
     parser.add_argument("--serving-env-sha256")
@@ -132,6 +145,14 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", args.name):
         parser.error("Use a short, unique alphanumeric job name")
+    if (args.function_benchmark or args.function_adapter) and not args.function_sample:
+        parser.error("Function benchmark requires --function-sample")
+    if args.function_sample_max_tokens and (not args.function_sample or args.function_benchmark):
+        parser.error("Long sampling requires standalone training prompts, not evaluation")
+    if args.function_benchmark_minutes and not (args.function_sample and args.function_benchmark):
+        parser.error("Extended worker time requires a fixed standalone evaluation")
+    if args.function_adapter and not args.function_adapter.startswith("model/adapters/"):
+        parser.error("Function adapter requires a sealed adapter")
     if args.chat_probe and (args.pair or args.train or not args.chat_probe.startswith("dataset/") or
                             not re.fullmatch(r"[0-9a-f]{64}", args.chat_probe_sha256 or "")):
         parser.error("Chat diagnostics require a standalone serving check and a pinned dataset/ request")
@@ -146,18 +167,28 @@ def main():
         parser.error("--pair-minutes requires --panel and a limit of 1 to 300 minutes")
     if args.harness and not args.pair:
         parser.error("A Harness candidate requires a paired check")
-    if not args.train and any(value is not None for value in (args.alpha, args.max_length, args.preserve, args.preserve_sha256, args.init_adapter)):
+    if args.checkpoint_step is not None and not args.train:
+        parser.error("Checkpoint requires training")
+    if not args.train and (args.standalone_scaling or any(value is not None for value in
+            (args.alpha, args.max_length, args.preserve, args.preserve_sha256, args.init_adapter))):
         parser.error("Training-only options require --train")
     if args.train:
         if not args.train.startswith("dataset/") or not re.fullmatch(r"[0-9a-f]{64}", args.train_sha256 or ""):
             parser.error("Training requires a dataset/ input and its lowercase SHA-256")
         steps = 2 if args.steps is None else args.steps
-        if not 1 <= steps <= 48 or (args.lr is not None and not 0 < args.lr <= 1e-4):
-            parser.error("Training accepts between 1 and 48 updates")
+        limit = 512 if args.standalone_scaling else 48
+        if not 1 <= steps <= limit or (args.lr is not None and not 0 < args.lr <= 1e-4):
+            parser.error(f"Training accepts between 1 and {limit} updates")
         if args.serving_env or args.serving_env_sha256 or args.pair:
             parser.error("A CUDA serving environment is used only for the 4090 check")
         job = {"stage": "train", "name": args.name, "train": args.train, "train_sha256": args.train_sha256, "steps": steps,
                "wheelhouse": args.wheelhouse}
+        if args.standalone_scaling:
+            job["standalone_scaling"] = True
+        if args.checkpoint_step is not None:
+            if not args.standalone_scaling or not 1 <= args.checkpoint_step < steps:
+                parser.error("Checkpoint requires standalone scaling and an interior update")
+            job["checkpoint_step"] = args.checkpoint_step
         if args.lr is not None:
             job["lr"] = args.lr
         if args.alpha is not None:
@@ -174,14 +205,34 @@ def main():
             if not args.init_adapter.startswith("model/adapters/"):
                 parser.error("Initial adapter must be a sealed model release")
             job["init_adapter"] = args.init_adapter
+        if args.function_eval or args.function_eval_sha256:
+            if not args.function_eval or not args.function_eval.startswith("dataset/") or not re.fullmatch(r"[0-9a-f]{64}", args.function_eval_sha256 or ""):
+                parser.error("Standalone holdout requires a pinned dataset path")
+            job["function_eval"] = {"path": args.function_eval, "sha256": args.function_eval_sha256}
     else:
+        if args.function_eval or args.function_eval_sha256:
+            parser.error("Standalone holdout runs during BF16 training verification")
         if (args.adapter and not args.adapter.startswith("model/adapters/")) or not args.serving_env:
             parser.error("Serving requires a model/adapters/ release and a pinned CUDA runtime archive")
         if not re.fullmatch(r"[0-9a-f]{64}", args.serving_env_sha256 or "") or args.wheelhouse or args.train_sha256 or args.steps is not None or args.lr is not None:
             parser.error("Serving expects --serving-env-sha256 and uses only the packed CUDA environment")
         job = {"stage": "serve", "name": args.name, "serving_env": args.serving_env,
                "serving_env_sha256": args.serving_env_sha256}
-        if args.harness:
+        if args.function_sample:
+            if (not args.function_sample.startswith("dataset/") or
+                    not re.fullmatch(r"[0-9a-f]{64}", args.function_sample_sha256 or "") or
+                    args.pair or args.chat_probe):
+                parser.error("Standalone sampling requires a pinned dataset and no tool or repository panel")
+            job["function_sample"] = {"path": args.function_sample, "sha256": args.function_sample_sha256}
+            if args.function_sample_max_tokens:
+                job["function_sample_max_tokens"] = args.function_sample_max_tokens
+            if args.function_benchmark:
+                job["function_benchmark"] = True
+            if args.function_benchmark_minutes:
+                job["function_benchmark_minutes"] = args.function_benchmark_minutes
+            if args.function_adapter:
+                job["function_adapter"] = args.function_adapter
+        elif args.harness:
             hashes = {str(path.relative_to(args.harness)): hashlib.sha256(path.read_bytes()).hexdigest()
                       for path in args.harness.rglob("*") if path.is_file()}
             if set(hashes) != {"agent.yaml", "eval_config.yaml", "prompts/system.md", "configs/sampling.yaml"}:

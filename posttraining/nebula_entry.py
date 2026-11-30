@@ -35,6 +35,12 @@ DEADLINE_SECONDS = {"train": 50 * 60, "serve": 30 * 60}
 def deadline_seconds(job):
     if job["stage"] == "opd":
         return job["seconds"]
+    if job["stage"] == "train" and job.get("standalone_scaling") and job.get("steps", 0) > 128:
+        return 90 * 60
+    if job["stage"] == "serve" and job.get("function_sample_max_tokens"):
+        return 45 * 60
+    if job["stage"] == "serve" and job.get("function_benchmark_minutes"):
+        return job["function_benchmark_minutes"] * 60
     if job.get("scaling_panel"):
         return 60 * 60
     if job.get("first_turn_panel"):
@@ -131,7 +137,7 @@ def stage_adapter(release, adapter):
         shutil.copyfile(release / name, target)
         if sha256(target) != record["sha256"][name]:
             raise ValueError(f"Training release differs: {name}")
-    return adapter
+    return adapter, record
 
 
 def train(request, scratch, mount, oss_root):
@@ -139,21 +145,32 @@ def train(request, scratch, mount, oss_root):
     shutil.copyfile(mount / request["train"], training_data)
     if sha256(training_data) != request["train_sha256"]:
         raise ValueError("Frozen training data SHA-256 differs")
+    if request.get("standalone_scaling"):
+        validate_standalone_sft(training_data, request["steps"])
     model = stage_model(scratch, mount)
     adapter = scratch / "adapter"
     command = [sys.executable, "-u", str(HERE / "train.py"), "--model", str(model),
                "--train", str(training_data), "--output", str(adapter), "--steps", str(request["steps"]),
                "--max-length", str(request.get("max_length", 2304)), "--alpha", str(request.get("alpha", 16))]
+    if request.get("standalone_scaling"):
+        command.append("--ordered-standalone")
+    if request.get("checkpoint_step") is not None:
+        command += ["--checkpoint-step", str(request["checkpoint_step"])]
     if request.get("lr") is not None:
         command += ["--lr", str(request["lr"])]
     if request.get("preserve"):
         preservation = mount / request["preserve"]
         if sha256(preservation) != request["preserve_sha256"]:
             raise ValueError("Preservation data differs")
+        if request.get("standalone_scaling"):
+            validate_standalone_sft(preservation, 1)
         command += ["--preserve", str(preservation)]
     if request.get("init_adapter"):
-        initial = stage_adapter(mount / request["init_adapter"], scratch / "initial-adapter")
+        initial, _ = stage_adapter(mount / request["init_adapter"], scratch / "initial-adapter")
         command += ["--init-adapter", str(initial)]
+    if request.get("function_eval"):
+        evaluation = fetch_verified(mount, request["function_eval"], scratch / "function-eval.jsonl")
+        command += ["--function-eval", str(evaluation)]
     os.environ.update(HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", TOKENIZERS_PARALLELISM="false")
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
         last = ""
@@ -164,7 +181,32 @@ def train(request, scratch, mount, oss_root):
         if process.wait():
             raise RuntimeError(f"Adapter acceptance failed with exit {process.returncode}")
     if not request.get("discard_output"):
-        publish(adapter, request, json.loads(last), mount, oss_root)
+        metrics = json.loads(last)
+        if request.get("checkpoint_step") is not None:
+            step = request["checkpoint_step"]
+            middle = dict(metrics["mid_checkpoint"], trained_ids=metrics["trained_ids"][:step],
+                          train_sha256=metrics["train_sha256"], model_config_sha256=metrics["model_config_sha256"],
+                          template_sha256=metrics["template_sha256"], tokenizer_sha256=metrics["tokenizer_sha256"])
+            publish(adapter.with_name(f"adapter-step-{step}"),
+                    dict(request, name=request["name"] + f"-step-{step}", steps=step), middle, mount, oss_root)
+        publish(adapter, request, metrics, mount, oss_root)
+
+
+def validate_standalone_sft(path, steps):
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line]
+    if not 1 <= steps <= len(rows) <= 512 or any(
+            row.get("objective") != "sft_function" or row.get("review") != "ordinary-functional"
+            or row.get("source") != "benchmark-functional-repair" or row.get("split") != "train"
+            or row.get("tools")
+            or [message.get("role") for message in row.get("messages", [])] != (
+                ["user", "assistant", "user", "assistant"] if row.get("label_source") == "teacher-revision"
+                else ["user", "assistant"])
+            or any(set(message) != {"role", "content"} or not isinstance(message["content"], str)
+                   for message in row["messages"])
+            for row in rows):
+        raise ValueError("Scaling requires reviewed standalone function SFT rows")
+    if len({row["instance_id"] for row in rows}) != len(rows):
+        raise ValueError("Scaling requires distinct training tasks")
 
 
 def check_serving_runtime(environment):
@@ -321,8 +363,10 @@ def serve(request, scratch, mount, oss_root):
         hashes = {str(path.relative_to(candidate)): sha256(path) for path in candidate.rglob("*") if path.is_file()}
         if hashes != request["harness"]:
             raise ValueError("Candidate Harness differs from the frozen files")
-    else:
-        adapter = stage_adapter(mount / request["adapter"], scratch / "adapter")
+    elif request.get("function_adapter"):
+        adapter, record = stage_adapter(mount / request["function_adapter"], scratch / "adapter")
+    elif not request.get("function_sample"):
+        adapter, record = stage_adapter(mount / request["adapter"], scratch / "adapter")
     archive = mount / request["serving_env"]
     if sha256(archive) != request["serving_env_sha256"]:
         raise ValueError("CUDA serving runtime archive SHA-256 differs")
@@ -337,6 +381,44 @@ def serve(request, scratch, mount, oss_root):
     if manifest:
         (destination / "progress.json").write_text(json.dumps({"phase": "staging_model"}))
     model = stage_model(scratch, mount)
+    if request.get("function_sample"):
+        sample = request["function_sample"]
+        prompts = fetch_verified(mount, sample, scratch / "functions.jsonl")
+        if request.get("function_benchmark_minutes") and (not request.get("function_benchmark") or any(
+                json.loads(line).get("benchmark") != "TACO" for line in prompts.read_text().splitlines() if line)):
+            raise ValueError("Extended evaluation time is limited to fixed TACO functions")
+        output = scratch / "student.jsonl"
+        policy_sha = MODEL_SHA256
+        if adapter and not request.get("function_benchmark"):
+            policy_sha = sha256(adapter / "adapter_model.safetensors")
+            if policy_sha != record["sha256"]["adapter_model.safetensors"]:
+                raise ValueError("Staged policy differs from sealed adapter")
+        command = [python, "-u", str(HERE / "sample_functions.py"), "--model", str(model),
+                   "--input", str(prompts), "--output", str(output), "--policy-sha", policy_sha]
+        if request.get("function_benchmark"):
+            command.append("--evaluate")
+        if request.get("function_sample_max_tokens"):
+            command += ["--sample-max-tokens", str(request["function_sample_max_tokens"])]
+        if adapter:
+            command += ["--adapter", str(adapter)]
+        subprocess.run(command, check=True, env=env)
+        sampled = [json.loads(line) for line in output.read_text().splitlines() if line]
+        if not request.get("function_benchmark") and any(row["policy_sha"] != policy_sha for row in sampled):
+            raise ValueError("Sampled rows differ from verified policy")
+        relative = Path("output/posttraining") / request["name"] / uuid.uuid4().hex
+        destination = mount / relative
+        destination.mkdir(parents=True, exist_ok=False)
+        shutil.copyfile(output, destination / output.name)
+        digest = sha256(output)
+        if sha256(destination / output.name) != digest:
+            raise IOError("Standalone sample readback differs")
+        receipt = {"status": "passed", "job": request, "policy_sha": policy_sha,
+                   "student_sha256": digest, "requests": len(sampled)}
+        if adapter:
+            receipt["adapter_sha256"] = record["sha256"]
+        (destination / "result.json").write_text(json.dumps(receipt) + "\n")
+        print(json.dumps({"standalone_samples": oss_root + relative.as_posix()}), flush=True)
+        return
     inputs = paired_inputs(request, manifest, scratch, mount) if manifest else None
     if inputs:
         _, _, _, _, wheels = inputs

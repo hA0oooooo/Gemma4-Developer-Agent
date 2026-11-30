@@ -2,7 +2,6 @@
 
 import argparse
 import asyncio
-import hashlib
 import json
 import os
 import posixpath
@@ -16,7 +15,7 @@ from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 from check_serving import api
-from nebula_entry import MODEL_SHA256
+from nebula_entry import MODEL_SHA256, sha256 as digest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,14 +25,6 @@ FROZEN = {
     "prompts/system.md": "d8e022e9df86ede0d69d1fdf843a18bbd77be33651c722250d5128dc62170bfc",
     "configs/sampling.yaml": "ad0efa7e8a10afa00cd037d3e808eac4bfea3b8eb5d185a4a88081d6b4d69ba9",
 }
-
-
-def digest(path):
-    with path.open("rb") as stream:
-        hasher = hashlib.sha256()
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            hasher.update(block)
-        return hasher.hexdigest()
 
 
 def solver_snapshot(archive, row, output):
@@ -79,7 +70,7 @@ def configs(output, adapter, harness=None):
     for name in ("adapter_config.json", "adapter_model.safetensors"):
         shutil.copyfile(adapter / name, dest / name)
     with (candidate / "agent.yaml").open("a") as stream:
-        stream.write("\nadapter: repair\n")
+        stream.write("adapter: repair\n")
     return {"base": base, "adapter": candidate}
 
 
@@ -215,6 +206,8 @@ def main():
     protocol = {"seed": args.seed, "model": str(args.model), "model_sha256": MODEL_SHA256,
                 "solver_sha256": digest(args.solver), "harness": FROZEN,
                 "sandbox": "namespace" if args.launcher else "docker"}
+    protocol["config_sha256"] = {arm: {str(p.relative_to(directory)): digest(p)
+        for p in sorted(directory.rglob("*")) if p.is_file()} for arm, directory in directories.items()}
     if args.adapter:
         protocol["adapter_sha256"] = {name: digest(args.adapter / name)
                                       for name in ("adapter_config.json", "adapter_model.safetensors")}

@@ -86,6 +86,7 @@ def materialize_dependencies(names, target, work, wheel_cache=None):
 
 def trial(row, archive, deps, image, patch, expected=None):
     start = time.monotonic()
+    deps = deps.resolve()
     container = f"gemma4-external-{uuid4().hex[:12]}"
     with tempfile.TemporaryDirectory(prefix=".gemma-grade-", dir=Path.home()) as temp:
         root = Path(temp)
@@ -105,15 +106,23 @@ def trial(row, archive, deps, image, patch, expected=None):
         repair = row["FAIL_TO_PASS"]
         selected = sorted({n.split("::", 1)[0] for n in repair}) if expected is None else sorted(
             set(repair) | set(expected))
+        # pip --target directories are not site directories unless added explicitly.
+        pytest_entry = ["python", "-m", "pytest"]
+        if any(deps.glob("*.pth")):
+            pytest_entry = ["python", "-c", "import site, sys; site.addsitedir('/case-deps'); "
+                            "import pytest; raise SystemExit(pytest.main(sys.argv[1:]))"]
+        pythonpath = "/judge:/workspace/src:/workspace:/case-deps"
+        if (workspace / "Lib").is_dir():
+            pythonpath = "/workspace/Lib:" + pythonpath
         command = ["docker", "run", "--rm", "--platform", "linux/amd64", "--name", container,
                    "--network", "none", "--read-only", "--pids-limit", "192", "--cpus", "1",
                    "--memory", "2g", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                    "--tmpfs", "/tmp:rw,size=128m", "-w", "/workspace",
-                   "-e", "PYTHONPATH=/judge:/workspace/src:/workspace:/case-deps",
+                   "-e", f"PYTHONPATH={pythonpath}", "-e", "HOME=/tmp",
                    "-e", "PYTHONDONTWRITEBYTECODE=1",
                    "-v", f"{workspace}:/workspace:ro", "-v", f"{deps}:/case-deps:ro",
                    "-v", f"{judge}:/judge:ro", image,
-                   "python", "-m", "pytest", "-o", "addopts=", "-p", "no:cacheprovider",
+                   *pytest_entry, "-o", "addopts=", "-p", "no:cacheprovider",
                    "-p", "swe_cases", "-q", "--tb=short", "--timeout=20", *selected]
         try:
             test = subprocess.run(command, text=True, capture_output=True, timeout=100)

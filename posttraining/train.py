@@ -61,7 +61,33 @@ def encode_example(tokenizer, row, max_length):
                 len(item["student_ids"]) != len(item["teacher_logprobs"])
                 for item in positions)):
             raise ValueError("Invalid OPD row")
+        mode = row.get("opd_loss", "reverse_kl")
+        if mode not in {"reverse_kl", "teacher_argmax"}:
+            raise ValueError("Unknown OPD objective")
+        positions = [{**item, "teacher_argmax": mode == "teacher_argmax"} for item in positions]
         return ids, [item["position"] for item in positions], positions
+    if row.get("objective") == "sft_function":
+        messages = row["messages"]
+        roles = [message["role"] for message in messages]
+        expected = ["user", "assistant", "user", "assistant"] if row.get("label_source") == "teacher-revision" else ["user", "assistant"]
+        if (row.get("review") != "ordinary-functional" or roles != expected or row.get("tools") or
+                any(set(message) != {"role", "content"} or not isinstance(message["content"], str)
+                    for message in messages)):
+            raise ValueError("Expected a reviewed standalone functional example")
+        prompt = tokenizer.apply_chat_template(messages[:-1], tokenize=False,
+                                               add_generation_prompt=True, enable_thinking=False)
+        native_prefix = tokenizer.apply_chat_template(messages[:-1], tokenize=False,
+                                                      add_generation_prompt=True, enable_thinking=True)
+        native_full = tokenizer.apply_chat_template(messages, tokenize=False, enable_thinking=True)
+        if not native_full.startswith(native_prefix):
+            raise ValueError("Invalid native standalone response template")
+        full = prompt + native_full[len(native_prefix):]
+        ids = tokenizer.encode(full, add_special_tokens=False)
+        prefix = tokenizer.encode(prompt, add_special_tokens=False)
+        start = len(prefix)
+        if not 0 < start < len(ids) <= max_length or ids[:start] != prefix:
+            raise ValueError("Invalid standalone completion boundary")
+        return ids, list(range(start, len(ids))), None
     ids, start = encode_tool_turn(tokenizer, row, max_length, single=row.get("target_kind") != "tool_group")
     positions = list(range(start, len(ids)))
     if row.get("target_kind") == "edit_file" and row.get("supervision") == "code":
@@ -102,7 +128,10 @@ def example_loss(model, example, device):
     for logit, item in zip(logits, soft, strict=True):
         selected = logit[torch.tensor(item["student_ids"], device=device)]
         teacher = torch.tensor(item["teacher_logprobs"], device=device)
-        losses.append(conditional_reverse_kl(selected, teacher))
+        if item.get("teacher_argmax"):
+            losses.append(-torch.log_softmax(selected.float(), dim=-1)[teacher.argmax()])
+        else:
+            losses.append(conditional_reverse_kl(selected, teacher))
     return torch.stack(losses).mean()
 
 
@@ -135,7 +164,29 @@ def load_base(path):
     return model
 
 
-def fit(base, examples, order, args, device, preservation=()):
+def standalone_answers(model, tokenizer, rows, device):
+    import torch
+
+    model.eval()
+    model.gradient_checkpointing_disable()
+    results = []
+    for row in rows:
+        prompt = tokenizer.apply_chat_template(row["messages"], tokenize=False,
+                                               add_generation_prompt=True, enable_thinking=False)
+        ids = tokenizer.encode(prompt, add_special_tokens=False)
+        inputs = torch.tensor([ids], device=device)
+        started = time.monotonic()
+        with torch.inference_mode():
+            output = model.generate(input_ids=inputs, attention_mask=torch.ones_like(inputs),
+                                    do_sample=False, max_new_tokens=1024, use_cache=True)
+        generated = output[0, len(ids):].tolist()
+        results.append({"instance_id": row["instance_id"], "text": tokenizer.decode(
+            generated, skip_special_tokens=True, clean_up_tokenization_spaces=False),
+            "generated_tokens": len(generated), "seconds": time.monotonic() - started})
+    return results
+
+
+def fit(base, examples, order, args, device, preservation=(), function_eval=None):
     import torch
     from peft import LoraConfig, PeftModel, get_peft_model
 
@@ -167,6 +218,7 @@ def fit(base, examples, order, args, device, preservation=()):
         raise ValueError(f"zero-initialized LoRA changed base logits by {initial_delta}")
     model.train()
     losses, gradients, token_count = [], [], 0
+    midpoint = None
     batches = [order] if examples[order[0]][2] is not None else [[index] for index in order]
     for step, batch in enumerate(batches):
         values = []
@@ -197,6 +249,15 @@ def fit(base, examples, order, args, device, preservation=()):
         optimizer.zero_grad(set_to_none=True)
         losses.append(sum(values)/len(values))
         gradients.append(grad)
+        if args.checkpoint_step == step + 1:
+            middle = args.output.with_name(f"adapter-step-{args.checkpoint_step}")
+            model.save_pretrained(middle, safe_serialization=True, save_embedding_layers=False)
+            (middle / "README.md").unlink(missing_ok=True)
+            middle_delta = (probe_logits() - initial_logits).abs().max().item()
+            midpoint = {"steps": step + 1, "supervised_tokens": token_count,
+                        "trained_logit_delta": middle_delta,
+                        "loss": list(losses), "grad_norm": list(gradients)}
+            model.train()
 
     trained = probe_logits()
     with model.disable_adapter():
@@ -214,9 +275,20 @@ def fit(base, examples, order, args, device, preservation=()):
         torch.testing.assert_close(reloaded, trained, rtol=0, atol=0)
         (directory / "README.md").unlink(missing_ok=True)
         directory.rename(args.output)
-    return {"loss": losses, "grad_norm": gradients, "supervised_tokens": token_count,
-            "trainable_parameters": sum(p.numel() for p in weights), "initial_logit_delta": initial_delta,
-            "trained_logit_delta": delta, "reload_logit_delta": (reloaded - trained).abs().max().item()}
+    metrics = {"loss": losses, "grad_norm": gradients, "supervised_tokens": token_count,
+               "trainable_parameters": sum(p.numel() for p in weights), "initial_logit_delta": initial_delta,
+               "trained_logit_delta": delta, "reload_logit_delta": (reloaded - trained).abs().max().item()}
+    if midpoint is not None:
+        metrics["mid_checkpoint"] = midpoint
+    if function_eval:
+        tokenizer, rows = function_eval
+        started = time.monotonic()
+        with model.disable_adapter():
+            baseline = standalone_answers(model, tokenizer, rows, device)
+        learned = standalone_answers(model, tokenizer, rows, device)
+        metrics["standalone_eval"] = {"mode": "decompressed_bf16", "base": baseline, "adapter": learned,
+                                      "seconds": time.monotonic() - started}
+    return metrics
 
 
 def main():
@@ -230,8 +302,11 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--alpha", type=int, default=16)
     parser.add_argument("--preserve", type=Path)
+    parser.add_argument("--function-eval", type=Path)
     parser.add_argument("--init-adapter", type=Path)
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--ordered-standalone", action="store_true")
+    parser.add_argument("--checkpoint-step", type=int)
     args = parser.parse_args()
     if not args.prepare_only and (not args.output or args.output.exists()):
         parser.error("training requires --output with a new directory name")
@@ -241,6 +316,16 @@ def main():
     data = args.train.read_bytes()
     rows = [json.loads(line) for line in data.splitlines() if line.strip()]
     examples = [encode_example(tokenizer, row, args.max_length) for row in rows]
+    function_eval = None
+    if args.function_eval:
+        held = [json.loads(line) for line in args.function_eval.read_text().splitlines() if line]
+        if (not 1 <= len(held) <= 4 or {r["instance_id"] for r in held} & {r["instance_id"] for r in rows} or
+                any(r.get("source") != "benchmark-inspired-api" or r.get("review") != "ordinary-functional"
+                    or r.get("split") != "holdout" or len(r["messages"]) != 1
+                    or set(r["messages"][0]) != {"role", "content"} or r["messages"][0]["role"] != "user"
+                    for r in held)):
+            raise ValueError("Expected disjoint standalone functional holdout prompts")
+        function_eval = (tokenizer, held)
     preservation = []
     if args.preserve:
         preserve_rows = [json.loads(line) for line in args.preserve.read_text().splitlines() if line]
@@ -250,7 +335,13 @@ def main():
     if not examples:
         raise ValueError("training data is empty")
     soft = [row for row in rows if row.get("objective") == "opd"]
-    if soft and (len(soft) != len(rows) or len({row["policy_sha"] for row in soft}) != 1 or args.steps != 1):
+    if args.ordered_standalone and (soft or any(row.get("objective") != "sft_function" for row in rows)
+                                    or len({row["instance_id"] for row in rows}) != len(rows)):
+        raise ValueError("An ordered standalone epoch requires distinct hard-target functions")
+    if args.checkpoint_step is not None and (not args.ordered_standalone or not 1 <= args.checkpoint_step < args.steps):
+        raise ValueError("An intermediate checkpoint requires an ordered standalone epoch")
+    if soft and (len(soft) != len(rows) or len({row["policy_sha"] for row in soft}) != 1
+                 or len({row.get("opd_loss", "reverse_kl") for row in soft}) != 1 or args.steps != 1):
         raise ValueError("OPD needs one frozen policy batch and one aggregate update")
     metrics = {"records": len(rows), "train_sha256": hashlib.sha256(data).hexdigest(),
                "template_sha256": hashlib.sha256(tokenizer.chat_template.encode()).hexdigest(),
@@ -258,6 +349,8 @@ def main():
                "model_config_sha256": hashlib.sha256((args.model / "config.json").read_bytes()).hexdigest(),
                "max_tokens": max(len(ids) for ids, _, _ in examples),
                "max_supervised_tokens": max(len(positions) for _, positions, _ in examples)}
+    if soft:
+        metrics["opd_loss"] = soft[0].get("opd_loss", "reverse_kl")
     if not args.prepare_only:
         import torch
 
@@ -279,7 +372,9 @@ def main():
                     actual.update(block)
             if actual.hexdigest() != policy_sha:
                 raise ValueError("OPD rollouts belong to another policy")
-        if soft or any(row.get("split") == "train" for row in rows):
+        if args.ordered_standalone:
+            order = list(range(args.steps))
+        elif soft or any(row.get("split") == "train" for row in rows):
             groups = {}
             for i, row in enumerate(rows):
                 groups.setdefault(row["instance_id"], []).append(i)
@@ -291,7 +386,7 @@ def main():
             order = rng.sample(range(len(rows)), args.steps)
         started = time.monotonic()
         model = load_base(args.model)
-        metrics.update(fit(model, examples, order, args, torch.device("cuda", 0), preservation))
+        metrics.update(fit(model, examples, order, args, torch.device("cuda", 0), preservation, function_eval))
         torch.cuda.synchronize()
         metrics.update({"steps": args.steps, "seed": args.seed, "lr": args.lr,
                         "trained_ids": [rows[i]["instance_id"] for i in order],
