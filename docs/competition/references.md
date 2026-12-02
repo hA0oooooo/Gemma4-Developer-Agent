@@ -16,7 +16,7 @@
 
 ##### 下载记录
 
-2026-10-13 已完整拉取官方 [Getting Started Notebook](https://www.kaggle.com/code/ryanholbrook/getting-started-gemma-4-developer-agent/notebook)，原始源码保存 [getting_started.ipynb](getting_started.ipynb)，最新代码对照与 Linux 适配见 [official_starter.md](../workflow/official_starter.md)
+2026-10-13 已完整拉取官方 [Getting Started Notebook](https://www.kaggle.com/code/ryanholbrook/getting-started-gemma-4-developer-agent/notebook)，原始源码保存 [getting_started.ipynb](getting_started.ipynb)，最新代码对照与 Linux 适配见 [基线工作流](../workflow/baseline.md)
 
 当前官方 Notebook 默认使用 12B，列出四种模型，并使用新的 Evaluator 参数；此前 2026-10-01 的模型与 SDK 记录是旧快照，后续应先阅读上述适配说明
 

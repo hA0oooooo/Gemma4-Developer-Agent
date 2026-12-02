@@ -9,6 +9,6 @@ Gemma 4 代码修复研究，包含固定 Agent Harness、LoRA 微调，以及�
 | `posttraining/` | 教师轨迹、稀疏 OPD、LoRA 训练、部署验证与配对评测 |
 | `docs/` | 实验方法、运行说明和结果记录 |
 
-已在单张 AMD Instinct MI308X 上验证 31B LoRA 更新，并在 48 GB RTX 4090 上验证量化推理加载。代码修复增益待配对评测
+已验证 31B LoRA 更新、量化部署及两个 Qwen 教师的原始概率读取。历史配对实验尚未筛出可晋级的提分权重，当前实验见[研究计划](docs/research/verified_recovery.md)
 
 [目录](docs/workflow/layout.md) · [训练与推理](docs/workflow/gpu_training_guide.md) · [研究记录](docs/research/index.md)

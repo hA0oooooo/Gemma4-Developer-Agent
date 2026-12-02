@@ -88,7 +88,6 @@ def collect(case, client, output, parent=None, cut=0, max_tools=8, actor="teache
     check_case(case)
     if actor not in ("student", "teacher") or (actor == "student" and parent):
         raise ValueError("Unsupported collection role")
-    output.mkdir(parents=True, exist_ok=False)
     files = dict(case["files"])
     messages = case["messages"]
     parent_id = None
@@ -112,6 +111,7 @@ def collect(case, client, output, parent=None, cut=0, max_tools=8, actor="teache
                 raise ValueError("Parent state differs from replay")
     if not 0 < max_tools <= 24:
         raise ValueError("No remaining bounded tool budget")
+    output.mkdir(parents=True, exist_ok=False)
     rollout = {"rollout_id": uuid4().hex, "instance_id": case["instance_id"],
                "parent_id": parent_id, "prefix_sha": digest(prefix), "tools": TOOLS,
                "messages": messages, "initial_tree": snapshot(files), "events": [],
@@ -152,6 +152,7 @@ def collect(case, client, output, parent=None, cut=0, max_tools=8, actor="teache
         rollout = splice(parent, cut, rollout)
     (output / "agent.patch").write_text(diff)
     (output / "rollout.json").write_text(json.dumps(rollout, ensure_ascii=False))
+    (output / "events.json").unlink(missing_ok=True)
     return rollout
 
 

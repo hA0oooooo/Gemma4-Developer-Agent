@@ -1,14 +1,22 @@
 ##### 当前开发基线
 
 submission/已恢复为公榜0.17原包中的四份文本，单31B、六原生工具、8192输出／4096思考、5分钟／24动作／40轮、单命令60秒
-原始评分ref57485865，原包 output/research/capacity-trial/submission.zip
+原始评分 57485865，当前封存包 `output/archive/baseline-kaggle.zip`
 SHA256 baea5d6b2c006d4ac758f79b5cfb2c500eefa84e08b37cc1f220e2a72ccf7563
 
 本次仅整理代码与文档，没有重新评分，既有官方与本地结论见[Harness收尾](../research/harness_closeout.md)
 旧Skill配置与源码通过Git版本effbee5查阅，不是当前默认方案
 历史回执随实验归档保存
 
-##### CPU检查与打包
+##### 官方 SDK 与数据
+
+官方 [Getting Started Notebook](https://www.kaggle.com/code/ryanholbrook/getting-started-gemma-4-developer-agent/notebook) 演示任务加载、模型服务、工具调用、补丁验证及 ZIP 包校验。仓库保留 [Notebook 参考](../competition/getting_started.ipynb)
+
+官方 [wheelhouse](https://www.kaggle.com/datasets/metric/gemma-4-developer-agent-wheelhouse) 提供 SDK 和定制 vLLM。根目录 `requirements.txt` 对应 Linux 环境，固定依赖放在 `cache/wheelhouse/`
+
+`src/prepare_inputs.py` 按需准备任务到 `dataset/competition/`、运行依赖到 `cache/wheelhouse/`、单个模型到 `model/`。`--task-only` 仅准备任务。训练与推理见[训练说明](gpu_training_guide.md)
+
+##### CPU 检查与打包
 
 在装有官方 SDK 的 Linux 环境，从仓库根目录执行
 
@@ -25,7 +33,7 @@ python src/build_submission.py --output output/packages/review.zip
 ##### 真实评测与独立复核
 
 单题入口src/run_baseline.py，配对入口src/evaluate_development.py，补丁独立复核入口src/check_patch.py
-模型、任务、输入、依赖与资源准备见[环境工作流](official_starter.md)，结果判读与环境资格见[本地检查](local_check.md)
+真实补丁使用 `src/check_patch.py` 或 `posttraining/grade.py` 在独立副本复核，外部普通功能题使用 `posttraining/external_eval.py`。先校准固定源码、依赖及验证测试，并记录失败、跳过和耗时。[执行环境审计](../research/execution_alignment.md) · [当前研究计划](../research/verified_recovery.md)
 旧30题是开发熟题，重新运行不产生独立验收
 
 ##### 正式提交

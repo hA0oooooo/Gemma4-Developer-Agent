@@ -1,26 +1,29 @@
-##### 研究入口
+##### 当前研究
 
-固定已评分 0.17 Harness，用配对实验验证模型微调的效果
-
-| 文件 | 唯一职责 |
+| 文档 | 职责 |
 | --- | --- |
-| [在真实编辑位置训练 Gemma 4 修全一个缺陷](verified_recovery.md) | 冻结评测、纠错数据、权重训练与正式提交 |
-| [可执行软件修复题与教师轨迹蒸馏](teacher_trajectories.md) | Qwen 与 DeepSeek 教师选择、真实工具轨迹、数据验收与后训练 |
-| [harness_closeout.md](harness_closeout.md) | 最终Harness结论、公开方案比较与正式评分边界 |
-| [execution_alignment.md](execution_alignment.md) | 本地与公开官方执行环境的一致、差异及未知项 |
-| [private_leaderboard_training.md](private_leaderboard_training.md) | 私榜约束、外部数据、SFT 与 RL 验收方案 |
-| [编辑时机与补丁验证的 LoRA 微调](lora_edit_and_check.md) | Nir Aberman 团队的决策点训练、部署对照和结果 |
-| [低秩权重编辑的行为回放与跨仓库验证](low_rank_edit_validation.md) | Özgün Genç 团队的权重编辑、动作回放和 OOD-C |
-| [零权重 LoRA 对照与下一轮训练选择](first_turn_comparison.md) | 首轮生成诊断、策略内蒸馏与强化学习进入条件 |
-| [真实决策点与原生终止信号的 SFT](decision_sft.md) | 纠正终止信号后的小更新训练与完整修复对照 |
-| [公开预算型 Harness 的完整修复对照](public_method.md) | 公开配置复现与独立验证器重建 |
-| [公开长上下文 LoRA 的量化部署与修复对照](public_adapter.md) | 现成公开权重的冻结 Harness 实测与评分器修复 |
-| [部分补丁补全的 LoRA 微调](repair_completion.md) | 本项目训练样本、31B adapter 与配对评测 |
-| [training_handoff.md](training_handoff.md) | bad case、数据资产、训练转换与奖励要求 |
-| [history.md](history.md) | 历史实验的主要结论 |
+| [后训练、仓库实评与正式提交](verified_recovery.md) | 当前执行方案，含旧候选实评、纠错 SFT、24 题选包、ZIP 交付及 Kaggle 回执 |
+| [可执行软件修复题与教师轨迹蒸馏](teacher_trajectories.md) | 论文依据、教师选择、成本与数据质量 |
+| [执行环境审计](execution_alignment.md) | 本地与官方环境已知差异 |
+| [训练及推理工作流](../workflow/gpu_training_guide.md) | 代码入口、目录和产物导航 |
+
+##### 历史研究
+
+| 文档 | 职责 |
+| --- | --- |
+| [Harness 结论](harness_closeout.md) | 冻结基线、公开方案比较、正式评分及历史实验 |
+| [初期私榜微调方案](private_leaderboard_training.md) | 比赛规则、数据来源和初期设计 |
+| [初期训练交接](training_handoff.md) | 旧轨迹包、历史训练及部署验收 |
+| [编辑时机与补丁验证的 LoRA 微调](lora_edit_and_check.md) | Nir Aberman 团队的方案和结果 |
+| [低秩权重编辑的行为回放与跨仓库验证](low_rank_edit_validation.md) | Özgün Genç 团队的方案和结果 |
+| [零权重 LoRA 与缩放对照](first_turn_comparison.md) | 原生终止信号、缩放诊断与整题结果 |
+| [真实决策点 SFT](decision_sft.md) | 原生终止信号修正后的训练和评测 |
+| [公开预算型 Harness](public_method.md) | 配置复现与独立验证 |
+| [公开长上下文 LoRA](public_adapter.md) | 已发布权重的量化部署与修复对照 |
+| [部分补丁补全的 LoRA 微调](repair_completion.md) | 本项目训练、部署、提交和配对结果 |
 
 ##### 固定题集
 
-development_set.json、confirmation_set.json、replication_set.json、remaining_acceptance_set.json保留原路径
-它们是历史抽样／划分元数据，运行入口和测试依赖这些身份，不代表题目仍未见
-原始patch、轨迹、JUnit、冻结协议与正式回执存放在实验归档，不随Git分发
+`development_set.json`、`confirmation_set.json`、`replication_set.json`、`remaining_acceptance_set.json` 为历史分组元数据，保留原文件名。下一轮按仓隔离的预定选题规则见[当前研究计划](verified_recovery.md)，题单在训练前冻结
+
+原始补丁、轨迹、JUnit、校验协议及回执保存在实验归档

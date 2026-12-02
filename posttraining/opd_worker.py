@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from nebula_entry import sha256
+from opd import require_batched_validation
 
 
 def protected(name):
@@ -92,6 +93,18 @@ def main():
     output = input_root / "output/posttraining" / job["name"]
     output.mkdir(parents=True, exist_ok=False)
     runtime = job["runtime"]
+    fast = job.get("fast", False)
+    batched = job.get("batched", False)
+    serial = job.get("serial", False)
+    scoped = fast or batched or serial
+    teacher_name = Path(job["teacher"]).name
+    flash_serial = serial and teacher_name == "Qwen3.8-Flash-Next" and job["tp"] == 4
+    qwen27 = teacher_name == "Qwen3.8-27B" and job["tp"] == 1
+    validate_fast = job.get("validate_fast", False)
+    if sum((fast, batched, serial)) > 1 or scoped and (not job.get("input") or not (qwen27 or flash_serial)):
+        raise ValueError("Scoped OPD requires a frozen standalone input and the qualified teacher profile")
+    if validate_fast and not (fast or batched):
+        raise ValueError("Fast validation requires fast scoring")
     archive = Path(runtime["archive"])
     if sha256(archive) != runtime["archive_sha256"]:
         raise ValueError("Inference backend archive differs")
@@ -136,7 +149,53 @@ def main():
             command += ["--input", str(source)]
         else:
             command.append("--probe")
-        subprocess.run(command, env=env, check=True, timeout=job["seconds"])
+        def run(command):
+            seconds = job["seconds"] - (time.monotonic() - started)
+            if seconds <= 0:
+                raise TimeoutError("Teacher worker deadline exceeded during setup")
+            # Separate processes release device allocations before switching scorers.
+            subprocess.run(command, env=env, check=True, timeout=seconds)
+
+        teacher_flags = []
+        if job.get("teacher_eval"):
+            if not (serial or batched and (validate_fast or job.get("validated_receipt"))):
+                raise ValueError("Teacher evaluation requires exact serial or numerically qualified batched scoring")
+            prompts = input_root / job["teacher_eval"]
+            if sha256(prompts) != job["teacher_eval_sha256"]:
+                raise ValueError("Frozen teacher evaluation prompts changed")
+            if job.get("validated_receipt"):
+                prior_path = input_root / job["validated_receipt"]
+                if sha256(prior_path) != job["validated_receipt_sha256"]:
+                    raise ValueError("Frozen validation receipt changed")
+                prior = json.loads(prior_path.read_text())
+                require_batched_validation(prior, job["batch_size"])
+                if (prior.get("runtime_sha256") != runtime["archive_sha256"]
+                        or not staged_hashes or prior.get("staged_sha256") != staged_hashes):
+                    raise ValueError("Prior receipt does not qualify this inference backend and teacher weights")
+                teacher_flags += ["--validated-receipt", str(prior_path)]
+            teacher_flags += ["--teacher-eval", str(prompts), "--teacher-eval-output", str(output / "teacher-eval.jsonl")]
+        if validate_fast:
+            reference = output / "validation-reference.json"
+            if job.get("reference"):
+                saved_reference = input_root / job["reference"]
+                if sha256(saved_reference) != job["reference_sha256"]:
+                    raise ValueError("Saved probability reference changed")
+                shutil.copyfile(saved_reference, reference)
+            else:
+                slow = list(command)
+                slow[slow.index("--output") + 1] = str(reference)
+                run(slow + ["--slow-validation"])
+            command += ["--compare-reference", str(reference),
+                        "--validation-output", str(output / "validation.json")]
+        if fast:
+            command.append("--fast")
+        if batched:
+            command += ["--batched", "--batch-size", str(job["batch_size"])]
+        if serial:
+            command += ["--serial", "--serial-wave-positions", str(job.get("serial_wave_positions", 512)),
+                        "--serial-parent-positions", str(job.get("serial_parent_positions", 32))]
+        command += teacher_flags
+        run(command)
         metadata = {name: sha256(model / name) for name in
                     ("config.json", "tokenizer.json", "chat_template.jinja", "model.safetensors.index.json")
                     if (model / name).is_file()}
@@ -147,6 +206,33 @@ def main():
                    "seconds": time.monotonic() - started,
                    "scores_sha256": sha256(output / "scores.jsonl"),
                    "runtime_sha256": runtime["archive_sha256"]}
+        if scoped:
+            receipt.update(scorer="vllm-serial" if serial else ("vllm-batched" if batched else "hf-fast-causal"),
+                           scoring=json.loads((output / "scoring.json").read_text()))
+        if flash_serial:
+            validation_path = output / "serial-validation.json"
+            receipt["serial_validation"] = json.loads(validation_path.read_text())
+            receipt["serial_validation_sha256"] = sha256(validation_path)
+            if receipt["serial_validation"]["status"] != "passed":
+                raise ValueError("Flash-Next score qualification failed")
+        if batched:
+            receipt["batch_size"] = job["batch_size"]
+        if validate_fast:
+            validation = json.loads((output / "validation.json").read_text())
+            validation.pop("fast_positions")
+            receipt.update(validation=validation, validation_sha256=sha256(output / "validation.json"),
+                           reference_sha256=sha256(reference))
+        if job.get("validated_receipt"):
+            receipt["validated_receipt_sha256"] = job["validated_receipt_sha256"]
+        if job.get("teacher_eval"):
+            teacher_path = output / "teacher-eval.jsonl"
+            teacher_rows = [json.loads(line) for line in teacher_path.read_text().splitlines() if line]
+            receipt["teacher_eval"] = {"rows": len(teacher_rows),
+                                       "admissible": sum(bool(r["code"]) for r in teacher_rows),
+                                       "generation_seconds": sum(r["seconds"] for r in teacher_rows),
+                                       "temperature": 0.0, "seed": 17, "max_tokens": 768, "thinking": False,
+                                       "input_sha256": job["teacher_eval_sha256"],
+                                       "sha256": sha256(teacher_path)}
         (output / "result.json").write_text(json.dumps(receipt)+"\n")
 
 

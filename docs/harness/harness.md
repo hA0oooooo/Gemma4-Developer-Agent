@@ -45,7 +45,7 @@ skill 目录必须有 SKILL.md，frontmatter 包含 name；run_skill_script 在�
 
 ##### 模型与运行限制
 
-所有主 Agent 和 sub-agent 必须使用同一个官方量化模型，可选 31B、12B、E4B、E2B；完整名称与 Linux 运行方式见 [官方入门适配](../workflow/official_starter.md)，可选不同 LoRA adapter，完整 base weights 不放入提交包
+所有主 Agent 和 sub-agent 必须使用同一个官方量化模型，可选 31B、12B、E4B、E2B；完整名称与 Linux 运行方式见 [官方入门适配](../workflow/baseline.md)，可选不同 LoRA adapter，完整 base weights 不放入提交包
 
 官方 guide 描述评测使用 4×NVIDIA L4、tensor_parallel_size=4、max_model_len=32768；combined prompt / reasoning / output 共用上下文
 

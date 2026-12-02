@@ -54,15 +54,29 @@
 公开SDK源码一致，但本地A6000／TP1／eager／依赖与公开示例仍有差异，隐藏评分器完整运行条件未知
 没有发现足以撤销旧REJECT的环境证据；完整比较、工作人员关于训练／测试仓库隔离的说明与来源统一见[execution_alignment.md](execution_alignment.md)
 
+##### 历史实验摘要
+
+| 方向 | 保留结论 |
+| --- | --- |
+| 正式评分 | 我方保留0.17，接口预算融合0.13，公开0.22原样包在我方0.15，事后行为检查0.15 |
+| 工具与提示 | 调用错误减少、组件可运行和单题成功没有稳定转化为整体晋级，不叠加为有效提分项 |
+| 延长预算 | 5→8分钟K=4候选24/120、对照35/120窄阳性，原生成本+20.53%，拒绝 |
+| 缩减思考与采样 | 已有完整负结果或稳定性未通过，不用新增seed救回 |
+| 补丁回退 | 19差异配对／7题未验证到至少两道合格的先正确后改坏机会，未准入新模型试验 |
+| 自建benchmark | 8题／47检查，双方源码支持8/8，存在饱和，只作机制诊断 |
+| 读取与测试设计 | 两批同12题三条件共72端点，读取修正支持2对4，测试器思考支持3对3，均拒绝 |
+| 验证与环境 | 窄测试不覆盖完整需求；本地配对与公开SDK审计不等于隐藏环境或公榜预测 |
+
+部分早期试验曾有局部正差值、后续未晋级；本页没有将所有历史试验归为同一统计结论
+同题重复数、窄阳性、源码支持与正式成绩按各自原协议解释，不能横向拼接
+
 ##### 后续入口
 
-模型训练的数据难点、轨迹身份、转换与奖励要求统一维护在[training_handoff.md](training_handoff.md)
-环境细节统一维护在[execution_alignment.md](execution_alignment.md)，历史原文见[history.md](history.md)
+模型训练的历史交接见[training_handoff.md](training_handoff.md)，当前实验方案与验收记录见[verified_recovery.md](verified_recovery.md)
+环境细节见[execution_alignment.md](execution_alignment.md)，原始实验回执另存
 
 ##### 收尾与导航
 
 本阶段复核记录留存原结果、失败、源码更正和原始提交包
-
-bounded-auto-research已更新公开版本身份、重复设计、环境审计、停止与训练交接规则，并通过skill-creator校验；本地缺PyYAML的校验失败保留，随后用现有Linux解释器验证临时副本，无安装依赖
 
 当前入口为本文件、execution_alignment.md和training_handoff.md。原始审计、规则对照、来源与完成核验放output/research/harness-closeout，不继续自动推进Harness研究
